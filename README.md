@@ -110,6 +110,45 @@ cd ~/deploy && ./run_board.sh
 Then open `http://<board-ip>:8090/` in a **browser** (VLC's MJPEG demuxer is
 pickier than a browser's `<img>` tag).
 
+### Optional: Tailscale access
+
+Tailscale lets you open the dashboard from another device on your tailnet
+without exposing port 8090 to the public internet.
+
+On the board:
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+tailscale ip -4
+```
+
+Keep `run_board.sh` running, then open `http://<tailscale-ip>:8090/` from a
+device signed in to the same tailnet. Keep the dashboard LAN-only unless your
+Tailscale ACLs and device access are configured; the dashboard itself has no
+authentication or TLS.
+
+For optional Tailscale SSH access to the board, enable it during setup:
+
+```bash
+sudo tailscale up --ssh
+ssh radxa@<board-name-or-tailscale-ip>
+```
+
+## Screenshots
+
+![Live dashboard](docs/screenshots/live-dashboard.png)
+
+![Recordings list](docs/screenshots/recordings-list.png)
+
+![Recording player](docs/screenshots/recording-player.png)
+
+![Live recording](docs/screenshots/recording-live.png)
+
+![Empty recordings view](docs/screenshots/recordings-empty.png)
+
+![Locked recording](docs/screenshots/recordings-locked.png)
+
 ### Configuration (environment variables)
 
 | Variable | Where | Default | Purpose |
