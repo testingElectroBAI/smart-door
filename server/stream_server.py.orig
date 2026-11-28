@@ -1,0 +1,1082 @@
+#!/usr/bin/env python3
+"""Smart Door dashboard: socket ingest -> MJPEG + SSE alerts. Stdlib + Flask only.
+
+Reads frames + alert metadata pushed by yolov5_demo_a733 (via FrameSink, see
+src/stream_out.h) over a Unix SOCK_SEQPACKET socket, and serves:
+  GET /              dashboard (dark-themed, video + live alert log)
+  GET /stream.mjpeg  multipart/x-mixed-replace MJPEG stream (latest frame only)
+  GET /alert-stream  Server-Sent Events: snapshot / enter / update / clear / status
+  GET /api/state     JSON snapshot of current alert state
+"""
+import json
+import logging
+import os
+import socket
+import struct
+import threading
+import time
+from collections import deque
+
+from flask import Flask, Response, jsonify
+
+SOCK_PATH   = os.environ.get("YOLO_SOCK", "/tmp/yolo_frames.sock")
+PORT        = int(os.environ.get("PORT", "8090"))
+MIN_HITS    = int(os.environ.get("ALERT_MIN_HITS", "2"))        # consecutive frames to fire "enter"
+CLEAR_AFTER = float(os.environ.get("ALERT_CLEAR_AFTER", "2.0"))  # seconds absent before "clear"
+RECV_BUF    = 4 * 1024 * 1024                                    # max message size (raise if JPEGs are bigger)
+
+MAGIC, VERSION = b"YF", 1
+HDR = struct.Struct("<2sBBI")   # magic, ver, n_entries, jpeg_len
+ENT = struct.Struct("<BBB")     # alert_id, count, conf_pct
+
+# alert_id -> (name, severity, human label). Must match src/alert_meta.h's enum order.
+ALERTS = {
+    0: ("person", "danger", "Person at the door"),
+    1: ("dog",    "warn",   "Dog at the door"),
+    2: ("cat",    "warn",   "Cat at the door"),
+}
+
+
+# ───────────────────────── protocol ─────────────────────────
+def parse_packet(mv):
+    """memoryview -> (jpeg_bytes, {name: (count, conf)}) or None if malformed."""
+    n = len(mv)
+    if n >= 2 and mv[0] == 0xFF and mv[1] == 0xD8:      # legacy raw JPEG, no header
+        return bytes(mv), {}
+    if n < HDR.size:
+        return None
+    magic, ver, cnt, jlen = HDR.unpack_from(mv, 0)
+    if magic != MAGIC or ver != VERSION:
+        return None
+    off = HDR.size + cnt * ENT.size
+    if off + jlen != n:                                  # also catches truncated messages
+        return None
+    seen = {}
+    for i in range(cnt):
+        aid, c, conf = ENT.unpack_from(mv, HDR.size + i * ENT.size)
+        a = ALERTS.get(aid)
+        if a and c:
+            seen[a[0]] = (c, conf)
+    return bytes(mv[off:]), seen
+
+
+# ───────────────────────── shared state ─────────────────────────
+class Track:
+    __slots__ = ("active", "hits", "last_seen", "since", "count", "conf")
+
+    def __init__(self):
+        self.active, self.hits = False, 0
+        self.last_seen = self.since = 0.0
+        self.count = self.conf = 0
+
+
+class Hub:
+    """All cross-thread state. Condition vars for frames/events + a lock for tracks."""
+
+    def __init__(self):
+        self._frame_cv, self._frame, self._frame_seq = threading.Condition(), None, 0
+        self._ev_cv, self._events, self._ev_id = threading.Condition(), deque(maxlen=256), 0
+        self._lock = threading.Lock()
+        self._tracks = {a[0]: Track() for a in ALERTS.values()}
+        self._meta = {a[0]: (a[1], a[2]) for a in ALERTS.values()}
+        self.producer = False
+
+    # ---- frames ----
+    def publish_frame(self, jpeg):
+        with self._frame_cv:
+            self._frame, self._frame_seq = jpeg, self._frame_seq + 1
+            self._frame_cv.notify_all()
+
+    def wait_frame(self, last_seq, timeout=5.0):
+        with self._frame_cv:
+            self._frame_cv.wait_for(lambda: self._frame_seq != last_seq, timeout)
+            return self._frame_seq, self._frame
+
+    # ---- events ----
+    def _emit(self, kind, payload):
+        data = json.dumps(payload, separators=(",", ":"))
+        with self._ev_cv:
+            self._ev_id += 1
+            self._events.append((self._ev_id, kind, data))
+            self._ev_cv.notify_all()
+
+    def current_event_id(self):
+        with self._ev_cv:
+            return self._ev_id
+
+    def events_since(self, cursor, timeout):
+        with self._ev_cv:
+            self._ev_cv.wait_for(lambda: self._ev_id > cursor, timeout)
+            return [e for e in self._events if e[0] > cursor]
+
+    def _payload(self, name, t, **extra):
+        sev, label = self._meta[name]
+        d = {"cls": name, "sev": sev, "label": label, "count": t.count,
+             "conf": t.conf, "ts": int(time.time() * 1000)}
+        d.update(extra)
+        return d
+
+    # ---- detection logic (called only from the ingest thread) ----
+    def on_detections(self, seen):
+        now, out = time.monotonic(), []
+        with self._lock:
+            for name, t in self._tracks.items():
+                hit = seen.get(name)
+                if hit:
+                    t.hits += 1
+                    t.last_seen = now
+                    prev_count = t.count
+                    t.count, t.conf = hit
+                    if not t.active and t.hits >= MIN_HITS:
+                        t.active, t.since = True, now
+                        out.append(("enter", self._payload(name, t)))
+                    elif t.active and t.count != prev_count:
+                        out.append(("update", self._payload(name, t)))
+                else:
+                    t.hits = 0
+            out += self._expire_locked(now, force=False)
+        for kind, p in out:                # emit outside the lock: no lock nesting
+            self._emit(kind, p)
+
+    def tick(self):
+        with self._lock:
+            out = self._expire_locked(time.monotonic(), force=False)
+        for kind, p in out:
+            self._emit(kind, p)
+
+    def set_producer(self, up):
+        out = []
+        with self._lock:
+            self.producer = up
+            if not up:                      # detector died: don't leave alarms latched
+                out = self._expire_locked(time.monotonic(), force=True)
+        for kind, p in out:
+            self._emit(kind, p)
+        self._emit("status", {"producer": up, "ts": int(time.time() * 1000)})
+
+    def _expire_locked(self, now, force):
+        out = []
+        for name, t in self._tracks.items():
+            if t.active and (force or now - t.last_seen > CLEAR_AFTER):
+                out.append(("clear", self._payload(name, t, duration=round(now - t.since, 1))))
+                t.active, t.hits = False, 0
+        return out
+
+    def snapshot(self):
+        with self._lock:
+            act = [self._payload(n, t, since=int((time.time() - (time.monotonic() - t.since)) * 1000))
+                   for n, t in self._tracks.items() if t.active]
+            return {"active": act, "producer": self.producer, "ts": int(time.time() * 1000)}
+
+
+hub = Hub()
+
+
+# ───────────────────────── socket ingest ─────────────────────────
+def serve_producer(conn, buf, view):
+    hub.set_producer(True)
+    conn.settimeout(0.25)                   # lets us run tick() even when frames stop
+    try:
+        while True:
+            try:
+                n = conn.recv_into(buf)
+            except socket.timeout:
+                hub.tick()
+                continue
+            if n == 0:
+                break                       # peer closed
+            pkt = parse_packet(view[:n])
+            if pkt is None:
+                continue                    # malformed: drop
+            jpeg, seen = pkt
+            hub.publish_frame(jpeg)
+            hub.on_detections(seen)
+    except OSError:
+        pass
+    finally:
+        conn.close()
+        hub.set_producer(False)
+
+
+def ingest_loop():
+    buf = bytearray(RECV_BUF)
+    view = memoryview(buf)
+    try:
+        os.unlink(SOCK_PATH)
+    except FileNotFoundError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    srv.bind(SOCK_PATH)
+    srv.listen(1)
+    print("[ingest] listening on", SOCK_PATH, flush=True)
+    while True:
+        conn, _ = srv.accept()
+        print("[ingest] producer connected", flush=True)
+        serve_producer(conn, buf, view)
+        print("[ingest] producer gone", flush=True)
+
+
+# ───────────────────────── HTTP ─────────────────────────
+app = Flask(__name__)
+logging.getLogger("werkzeug").setLevel(logging.WARNING)
+
+
+@app.route("/")
+def index():
+    return Response(INDEX_HTML, mimetype="text/html")
+
+
+@app.route("/stream.mjpeg")
+def mjpeg():
+    def gen():
+        seq = 0
+        while True:
+            seq, frame = hub.wait_frame(seq)
+            if frame is None:
+                continue
+            yield (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
+                   % len(frame)) + frame + b"\r\n"
+    return Response(gen(), mimetype="multipart/x-mixed-replace; boundary=frame",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.route("/alert-stream")
+def alert_stream():
+    def gen():
+        yield "retry: 2000\n\n"
+        cursor = hub.current_event_id()               # read cursor BEFORE snapshot: no missed events
+        yield "event: snapshot\ndata: %s\n\n" % json.dumps(hub.snapshot())
+        while True:
+            events = hub.events_since(cursor, timeout=15)
+            if not events:
+                yield ": ping\n\n"                    # keep proxies / TCP alive
+                continue
+            cursor = events[-1][0]
+            for eid, kind, data in events:
+                yield "id: %d\nevent: %s\ndata: %s\n\n" % (eid, kind, data)
+    return Response(gen(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.route("/api/state")
+def api_state():
+    return jsonify(hub.snapshot())
+
+
+# ───────────────────────── frontend ─────────────────────────
+INDEX_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Smart Door Monitor</title>
+  <style>
+    /* CSS Reset & System Font Theme */
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+
+      --danger: #ff4d4f;
+      --warning: #f5a524;
+      --success: #2ea043;
+      --info: #58a6ff;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background-color: var(--bg);
+      color: var(--text);
+      font-size: 13.5px;
+      line-height: 1.45;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Top Header */
+    header {
+      height: 54px;
+      min-height: 54px;
+      background-color: var(--panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 16px;
+      z-index: 20;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 600;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+      color: var(--text);
+    }
+
+    .brand-tag {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border);
+      padding: 2px 7px;
+      border-radius: 4px;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 9999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      white-space: nowrap;
+      transition: background-color 0.25s ease, border-color 0.25s ease, color 0.25s ease;
+    }
+
+    .pill-alarm-clear {
+      background: rgba(46, 160, 67, 0.15);
+      color: #3fb950;
+      border: 1px solid rgba(46, 160, 67, 0.4);
+    }
+
+    .pill-alarm-warning {
+      background: var(--warning);
+      color: #0d1117;
+      border: 1px solid var(--warning);
+      animation: pulse-warn 1.8s infinite ease-in-out;
+    }
+
+    .pill-alarm-danger {
+      background: var(--danger);
+      color: #ffffff;
+      border: 1px solid var(--danger);
+      animation: pulse-danger 0.9s infinite ease-in-out;
+    }
+
+    @keyframes pulse-danger {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(255, 77, 79, 0.7); opacity: 1; }
+      50% { box-shadow: 0 0 0 6px rgba(255, 77, 79, 0); opacity: 0.92; }
+    }
+
+    @keyframes pulse-warn {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(245, 165, 36, 0.6); }
+      50% { box-shadow: 0 0 0 5px rgba(245, 165, 36, 0); }
+    }
+
+    .pill-conn {
+      background: #21262d;
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+
+    .dot-live {
+      background-color: var(--success);
+      box-shadow: 0 0 6px var(--success);
+      animation: blink 2.5s infinite;
+    }
+
+    .dot-reconnecting {
+      background-color: var(--danger);
+      box-shadow: 0 0 6px var(--danger);
+      animation: blink 0.8s infinite;
+    }
+
+    .dot-connecting {
+      background-color: var(--warning);
+    }
+
+    @keyframes blink {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+
+    /* Main Dashboard Grid */
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 2fr) minmax(320px, 360px);
+      gap: 14px;
+      padding: 14px;
+      overflow: hidden;
+    }
+
+    .video-viewport {
+      background: #000000;
+      border-radius: 10px;
+      border: 1.5px solid var(--border);
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: border-color 0.3s ease, box-shadow 0.3s ease;
+    }
+
+    .video-viewport.state-danger {
+      border-color: var(--danger);
+      box-shadow: inset 0 0 20px rgba(255, 77, 79, 0.25), 0 0 16px rgba(255, 77, 79, 0.35);
+      animation: border-flash-danger 1s infinite alternate;
+    }
+
+    .video-viewport.state-warning {
+      border-color: var(--warning);
+      box-shadow: inset 0 0 15px rgba(245, 165, 36, 0.2), 0 0 12px rgba(245, 165, 36, 0.25);
+      animation: border-flash-warn 2s infinite alternate;
+    }
+
+    @keyframes border-flash-danger {
+      0% { border-color: rgba(255, 77, 79, 0.6); }
+      100% { border-color: rgba(255, 77, 79, 1); box-shadow: inset 0 0 25px rgba(255, 77, 79, 0.4), 0 0 20px rgba(255, 77, 79, 0.5); }
+    }
+
+    @keyframes border-flash-warn {
+      0% { border-color: rgba(245, 165, 36, 0.5); }
+      100% { border-color: rgba(245, 165, 36, 1); box-shadow: inset 0 0 20px rgba(245, 165, 36, 0.3), 0 0 16px rgba(245, 165, 36, 0.35); }
+    }
+
+    .video-stream-img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      pointer-events: none;
+      user-select: none;
+      background: #000;
+    }
+
+    .video-badge {
+      position: absolute;
+      top: 14px;
+      left: 14px;
+      background: rgba(13, 17, 23, 0.82);
+      backdrop-filter: blur(6px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      padding: 4px 9px;
+      border-radius: 6px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      font-weight: 500;
+      color: #f0f6fc;
+      z-index: 10;
+    }
+
+    .video-badge .rec-dot {
+      width: 6.5px;
+      height: 6.5px;
+      background-color: var(--danger);
+      border-radius: 50%;
+      animation: blink 1.2s infinite;
+    }
+
+    .video-metrics {
+      position: absolute;
+      top: 14px;
+      right: 14px;
+      background: rgba(13, 17, 23, 0.78);
+      backdrop-filter: blur(6px);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      padding: 4px 8px;
+      border-radius: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      z-index: 10;
+      display: flex;
+      gap: 12px;
+    }
+
+    .video-metrics span b {
+      color: #c9d1d9;
+      font-weight: normal;
+    }
+
+    .video-bottom-bar {
+      position: absolute;
+      bottom: 12px;
+      left: 12px;
+      right: 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: rgba(255, 255, 255, 0.65);
+      background: rgba(13, 17, 23, 0.65);
+      backdrop-filter: blur(4px);
+      padding: 4px 10px;
+      border-radius: 6px;
+      pointer-events: none;
+    }
+
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      height: 100%;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .panel-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .panel-header {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: rgba(255, 255, 255, 0.015);
+    }
+
+    .panel-title {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .panel-counter {
+      background: #21262d;
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+    }
+
+    .active-alerts-panel {
+      flex-shrink: 0;
+      max-height: 250px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .active-alerts-stack {
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      overflow-y: auto;
+    }
+
+    .empty-state {
+      padding: 20px 12px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 12.5px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .empty-state .icon {
+      font-size: 18px;
+      opacity: 0.8;
+      color: var(--success);
+    }
+
+    .alert-card {
+      border-radius: 8px;
+      padding: 9px 12px;
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      position: relative;
+      transform-origin: top;
+      transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+      animation: slideDownIn 0.32s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+      border-width: 1px;
+      border-style: solid;
+    }
+
+    .alert-card.exiting {
+      animation: slideUpOut 0.3s cubic-bezier(0.7, 0, 0.84, 0) forwards;
+    }
+
+    @keyframes slideDownIn {
+      0% { opacity: 0; transform: translateY(-10px) scale(0.97); max-height: 0; margin-bottom: 0; padding-top: 0; padding-bottom: 0; }
+      100% { opacity: 1; transform: translateY(0) scale(1); max-height: 120px; }
+    }
+
+    @keyframes slideUpOut {
+      0% { opacity: 1; transform: translateY(0) scale(1); max-height: 120px; }
+      100% { opacity: 0; transform: translateY(-8px) scale(0.96); max-height: 0; padding-top: 0; padding-bottom: 0; margin-bottom: -8px; }
+    }
+
+    .alert-card.danger {
+      background: rgba(255, 77, 79, 0.1);
+      border-color: rgba(255, 77, 79, 0.6);
+      border-left: 4px solid var(--danger);
+    }
+
+    .alert-card.warning {
+      background: rgba(245, 165, 36, 0.1);
+      border-color: rgba(245, 165, 36, 0.6);
+      border-left: 4px solid var(--warning);
+    }
+
+    .alert-card-icon {
+      font-size: 20px;
+      line-height: 1;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    .alert-card-content {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .alert-card-title {
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--text);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .alert-card-title .severity-tag {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      padding: 1px 5px;
+      border-radius: 3px;
+      font-weight: 700;
+    }
+
+    .alert-card.danger .severity-tag {
+      background: rgba(255, 77, 79, 0.25);
+      color: #ff7875;
+    }
+
+    .alert-card.warning .severity-tag {
+      background: rgba(245, 165, 36, 0.25);
+      color: #ffc069;
+    }
+
+    .alert-card-sub {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 2px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+    }
+
+    .log-panel {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .log-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .btn-action {
+      background: #21262d;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 5px;
+      font-size: 10px;
+      font-family: var(--font-mono);
+      padding: 2px 7px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .btn-action:hover {
+      background: #30363d;
+      color: var(--text);
+    }
+
+    .log-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 6px 10px 12px 10px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .log-item {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      padding: 4px 6px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.015);
+      border-left: 2px solid transparent;
+      animation: fadeInRow 0.25s ease-out forwards;
+      line-height: 1.35;
+      word-break: break-word;
+    }
+
+    @keyframes fadeInRow {
+      from { opacity: 0; transform: translateY(-4px); background: rgba(88, 166, 255, 0.1); }
+      to { opacity: 1; transform: translateY(0); background: rgba(255, 255, 255, 0.015); }
+    }
+
+    .log-time {
+      color: var(--muted);
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+    }
+
+    .log-msg { flex: 1; }
+
+    .log-type-danger { color: #ff7875; border-left-color: var(--danger); background: rgba(255, 77, 79, 0.04); }
+    .log-type-warning { color: #ffc069; border-left-color: var(--warning); background: rgba(245, 165, 36, 0.04); }
+    .log-type-success { color: #56d364; border-left-color: var(--success); background: rgba(46, 160, 67, 0.04); }
+    .log-type-info { color: #8b949e; border-left-color: #388bfd; }
+
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #30363d; border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: #484f58; }
+
+    @media (max-width: 860px) {
+      body { height: auto; min-height: 100vh; overflow-y: auto; }
+      header { position: sticky; top: 0; }
+      main { grid-template-columns: 1fr; height: auto; overflow: visible; padding: 10px; gap: 10px; }
+      .video-viewport { aspect-ratio: 16 / 9; height: auto; min-height: 240px; }
+      .sidebar { height: auto; overflow: visible; }
+      .log-panel { height: 380px; }
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="brand">
+      <span>🚪 Smart Door Monitor</span>
+      <span class="brand-tag">a733-npu-yolov5</span>
+    </div>
+    <div class="header-actions">
+      <div id="connPill" class="pill pill-conn" title="SSE connection to /alert-stream">
+        <span id="connDot" class="status-dot dot-connecting"></span>
+        <span id="connText">CONNECTING…</span>
+      </div>
+      <div id="alarmPill" class="pill pill-alarm-clear">
+        <span id="alarmIcon">✓</span>
+        <span id="alarmText">ALL CLEAR</span>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section id="videoViewport" class="video-viewport">
+      <!-- Real MJPEG feed from Flask: multipart/x-mixed-replace at /stream.mjpeg -->
+      <img id="cameraFeed" class="video-stream-img" src="/stream.mjpeg" alt="Live door camera feed" />
+
+      <div class="video-badge">
+        <span class="rec-dot"></span>
+        <span>LIVE · NPU EDGE AI</span>
+      </div>
+
+      <div class="video-metrics">
+        <span>FPS: <b id="statFps">--</b></span>
+        <span>DETECTOR: <b id="statProducer">--</b></span>
+      </div>
+
+      <div class="video-bottom-bar">
+        <span id="cctvTimestamp">CAM-01 FRONT-DOOR</span>
+        <span>MJPEG · SOCK_SEQPACKET → HTTP</span>
+      </div>
+    </section>
+
+    <aside class="sidebar">
+      <div class="panel-card active-alerts-panel">
+        <div class="panel-header">
+          <span class="panel-title"><span>Active Detections</span></span>
+          <span id="alertCountBadge" class="panel-counter">0 Active</span>
+        </div>
+        <div id="activeAlertsStack" class="active-alerts-stack">
+          <div class="empty-state">
+            <span class="icon">✓</span>
+            <div style="font-weight: 500; color: #c9d1d9;">No Active Alerts</div>
+            <div style="font-size: 11px;">Neural pipeline active · monitoring doorstep</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel-card log-panel">
+        <div class="panel-header">
+          <span class="panel-title"><span>System Event Log</span></span>
+          <div class="log-controls">
+            <button class="btn-action" onclick="toggleAutoScroll()" id="btnAutoScroll" title="Toggle autoscroll">LOCK SCROLL</button>
+            <button class="btn-action" onclick="clearLogs()" title="Clear local visual log">CLEAR</button>
+          </div>
+        </div>
+        <div id="systemLogList" class="log-list"></div>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    "use strict";
+
+    // ---- Maps our backend's alert_id/class name to icon + display defaults ----
+    const ICONS = { person: "🧍", dog: "🐕", cat: "🐈" };
+
+    const state = {
+      alerts: new Map(),      // cls -> {cls,sev,label,count,conf,ts,since}
+      autoScroll: true,
+      producer: false,
+      frameCount: 0,
+      lastFpsTick: Date.now(),
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const alarmPill = $("alarmPill"), alarmIcon = $("alarmIcon"), alarmText = $("alarmText");
+    const connPill = $("connPill"), connDot = $("connDot"), connText = $("connText");
+    const videoViewport = $("videoViewport"), cameraFeed = $("cameraFeed");
+    const activeAlertsStack = $("activeAlertsStack"), alertCountBadge = $("alertCountBadge");
+    const systemLogList = $("systemLogList");
+    const cctvTimestamp = $("cctvTimestamp"), statFps = $("statFps"), statProducer = $("statProducer");
+    const btnAutoScroll = $("btnAutoScroll");
+
+    function nowStr() { return new Date().toTimeString().split(" ")[0]; }
+
+    function updateCctvTimestamp() {
+      const now = new Date();
+      const yr = now.getFullYear(), mo = String(now.getMonth() + 1).padStart(2, "0"),
+            da = String(now.getDate()).padStart(2, "0");
+      cctvTimestamp.textContent = `CAM-01 FRONT-DOOR — ${yr}-${mo}-${da} ${nowStr()}`;
+    }
+    setInterval(updateCctvTimestamp, 1000);
+    updateCctvTimestamp();
+
+    // Approximate FPS by counting MJPEG frame loads (real number, not simulated).
+    cameraFeed.addEventListener("load", () => { state.frameCount++; });
+    setInterval(() => {
+      const now = Date.now();
+      const secs = (now - state.lastFpsTick) / 1000;
+      statFps.textContent = secs > 0 ? (state.frameCount / secs).toFixed(1) : "--";
+      state.frameCount = 0;
+      state.lastFpsTick = now;
+    }, 2000);
+    cameraFeed.onerror = () => setTimeout(() => { cameraFeed.src = "/stream.mjpeg?" + Date.now(); }, 1000);
+
+    function addLogEntry(type, message) {
+      const row = document.createElement("div");
+      row.className = `log-item log-type-${type}`;
+      row.innerHTML = `<span class="log-time">${nowStr()}</span><span class="log-msg">${message}</span>`;
+      systemLogList.insertBefore(row, systemLogList.firstChild);
+      if (systemLogList.children.length > 200) systemLogList.removeChild(systemLogList.lastChild);
+      if (state.autoScroll) systemLogList.scrollTop = 0;
+    }
+
+    function toggleAutoScroll() {
+      state.autoScroll = !state.autoScroll;
+      btnAutoScroll.textContent = state.autoScroll ? "LOCK SCROLL" : "FREE SCROLL";
+      btnAutoScroll.style.color = state.autoScroll ? "var(--info)" : "var(--muted)";
+    }
+
+    function clearLogs() {
+      systemLogList.innerHTML = "";
+      addLogEntry("info", "<b>LOCAL LOG:</b> View cleared by operator");
+    }
+
+    function updateSystemStatus() {
+      const list = Array.from(state.alerts.values());
+      alertCountBadge.textContent = `${list.length} Active`;
+
+      let highest = "clear", personActive = false, animalActive = false;
+      for (const a of list) {
+        if (a.sev === "danger") highest = "danger";
+        else if (a.sev === "warn" && highest !== "danger") highest = "warning"; // keep CSS class name
+        if (a.cls === "person") personActive = true;
+        if (a.cls === "dog" || a.cls === "cat") animalActive = true;
+      }
+
+      videoViewport.className = "video-viewport";
+      if (highest === "danger") videoViewport.classList.add("state-danger");
+      else if (highest === "warning") videoViewport.classList.add("state-warning");
+
+      alarmPill.className = "pill";
+      if (highest === "danger") {
+        alarmPill.classList.add("pill-alarm-danger");
+        alarmIcon.textContent = "⚠"; alarmText.textContent = personActive ? "PERSON DETECTED" : "ALERT: INTRUSION";
+      } else if (highest === "warning") {
+        alarmPill.classList.add("pill-alarm-warning");
+        alarmIcon.textContent = "⚠"; alarmText.textContent = animalActive ? "ANIMAL DETECTED" : "WARNING ACTIVE";
+      } else {
+        alarmPill.classList.add("pill-alarm-clear");
+        alarmIcon.textContent = "✓"; alarmText.textContent = "ALL CLEAR";
+      }
+
+      if (list.length === 0 && !activeAlertsStack.querySelector(".empty-state")) {
+        activeAlertsStack.innerHTML = `
+          <div class="empty-state">
+            <span class="icon">✓</span>
+            <div style="font-weight: 500; color: #c9d1d9;">No Active Alerts</div>
+            <div style="font-size: 11px;">Neural pipeline active · monitoring doorstep</div>
+          </div>`;
+      } else if (list.length > 0) {
+        const empty = activeAlertsStack.querySelector(".empty-state");
+        if (empty) empty.remove();
+      }
+    }
+
+    // sev from backend is "danger" | "warn" — CSS class for the mid tier is "warning"
+    function cssSev(sev) { return sev === "warn" ? "warning" : sev; }
+
+    function upsertCard(a) {
+      const sevClass = cssSev(a.sev);
+      let card = document.getElementById(`card-${a.cls}`);
+      if (!card) {
+        card = document.createElement("div");
+        card.id = `card-${a.cls}`;
+        card.dataset.id = a.cls;
+        activeAlertsStack.insertBefore(card, activeAlertsStack.firstChild);
+      }
+      card.className = `alert-card ${sevClass}`;
+      card.innerHTML = `
+        <div class="alert-card-icon">${ICONS[a.cls] || "⚠️"}</div>
+        <div class="alert-card-content">
+          <div class="alert-card-title">
+            <span>${a.label}${a.count > 1 ? " ×" + a.count : ""}</span>
+            <span class="severity-tag">${sevClass === "danger" ? "HIGH" : "MED"}</span>
+          </div>
+          <div class="alert-card-sub">
+            <span>Conf: ${a.conf}%</span>
+          </div>
+          <div class="alert-card-sub" style="margin-top:3px;font-size:10px;color:${sevClass === "danger" ? "#ff7875" : "#ffc069"};">
+            ⏱ Tracking active
+          </div>
+        </div>`;
+    }
+
+    function dropCard(cls) {
+      const card = document.getElementById(`card-${cls}`);
+      if (!card) return;
+      card.classList.add("exiting");
+      setTimeout(() => { if (card.parentNode) card.parentNode.removeChild(card); }, 280);
+    }
+
+    // ---- Real-time wiring: EventSource against /alert-stream (Phase 3 backend) ----
+    const es = new EventSource("/alert-stream");
+    const parse = (e) => JSON.parse(e.data);
+
+    es.onopen = () => {
+      connDot.className = "status-dot dot-live";
+      connText.textContent = "LIVE · SSE";
+      connPill.style.borderColor = "var(--border)";
+    };
+    es.onerror = () => {
+      connDot.className = "status-dot dot-reconnecting";
+      connText.textContent = "RECONNECTING…";
+      connPill.style.borderColor = "rgba(255, 77, 79, 0.4)";
+      addLogEntry("danger", "<b>NETWORK:</b> Lost SSE connection, retrying…");
+    };
+
+    es.addEventListener("snapshot", (e) => {
+      const s = parse(e);
+      Array.from(state.alerts.keys()).forEach(dropCard);
+      state.alerts.clear();
+      s.active.forEach((a) => { state.alerts.set(a.cls, a); upsertCard(a); });
+      state.producer = s.producer;
+      statProducer.textContent = s.producer ? "ONLINE" : "OFFLINE";
+      addLogEntry("info", `<b>SYSTEM:</b> Connected · detector ${s.producer ? "online" : "offline"}`);
+      updateSystemStatus();
+    });
+
+    es.addEventListener("enter", (e) => {
+      const a = parse(e);
+      state.alerts.set(a.cls, a);
+      upsertCard(a);
+      const logType = a.sev === "danger" ? "danger" : "warning";
+      addLogEntry(logType, `<b>ALERT [${a.sev === "danger" ? "HIGH" : "MED"}]:</b> ${a.label} detected (conf: ${a.conf}%)`);
+      updateSystemStatus();
+    });
+
+    es.addEventListener("update", (e) => {
+      const a = parse(e);
+      state.alerts.set(a.cls, a);
+      upsertCard(a);
+      addLogEntry("warning", `<b>UPDATE:</b> ${a.label} — count now ${a.count}`);
+    });
+
+    es.addEventListener("clear", (e) => {
+      const a = parse(e);
+      state.alerts.delete(a.cls);
+      dropCard(a.cls);
+      addLogEntry("success", `<b>CLEARED:</b> ${a.label} left frame (${a.duration}s)`);
+      updateSystemStatus();
+    });
+
+    es.addEventListener("status", (e) => {
+      const s = parse(e);
+      state.producer = s.producer;
+      statProducer.textContent = s.producer ? "ONLINE" : "OFFLINE";
+      addLogEntry(s.producer ? "success" : "danger", `<b>DETECTOR:</b> ${s.producer ? "connected" : "disconnected"}`);
+    });
+
+    updateSystemStatus();
+  </script>
+</body>
+</html>
+"""
+
+if __name__ == "__main__":
+    threading.Thread(target=ingest_loop, daemon=True).start()
+    app.run(host="0.0.0.0", port=PORT, threaded=True, use_reloader=False)

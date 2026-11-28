@@ -1,0 +1,29 @@
+# Vendor model zoo is not part of this repo — fetch it per the Radxa docs.
+awnpu_model_zoo*/
+*.nb
+
+# Build artifacts
+build/
+*.o
+*.a
+*.so
+yolov5_demo_a733
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+secrets.json
+
+# Editor / OS
+.vscode/
+.DS_Store
+*.bak
